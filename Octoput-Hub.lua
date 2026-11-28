@@ -6848,7 +6848,7 @@ local function RunAutoClaimCodes()
         elseif ok and (normalized:find("already", 1, true) or normalized:find("claimed", 1, true)) then
             alreadyCount = alreadyCount + 1
             print("[Octoput Hub] Already claimed: " .. code)
-        elseif ok and result ~= "needs_social" then
+        elseif ok and result ~= "needs_social" and not (result == nil and detail ~= nil) then
             -- The game's own redemption UI does not interpret normal endpoint replies;
             -- count the request as submitted rather than claiming it definitely succeeded.
             attemptedCount = attemptedCount + 1
