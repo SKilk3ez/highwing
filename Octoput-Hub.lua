@@ -7414,6 +7414,51 @@ function RequestLobbyStart(lobbyId)
     return false
 end
 
+-- Auto Start must wait until the local character and canonical unit definitions
+-- have replicated in the destination server. This avoids voting while character
+-- data is still being initialized after a teleport.
+function IsAutoStartCharacterDataReady()
+    local character = player.Character
+    if not character or not character.Parent then
+        return false
+    end
+
+    if not character:FindFirstChildOfClass("Humanoid")
+        or not character:FindFirstChild("HumanoidRootPart") then
+        return false
+    end
+
+    local appearanceLoaded = false
+    pcall(function()
+        appearanceLoaded = player:HasAppearanceLoaded()
+    end)
+    if not appearanceLoaded then
+        return false
+    end
+
+    local jobId = tostring(game.JobId or "")
+    if UnitsDataCacheReady == true
+        and UnitsDataCacheJobId == jobId
+        and type(UnitsDataCache) == "table"
+        and next(UnitsDataCache) ~= nil then
+        return true
+    end
+
+    -- GetUnitsData loads the game's canonical ReplicatedStorage.src.Data.Units
+    -- module and merges Loader data; it also marks the cache ready for this job.
+    local ok, units = pcall(function()
+        return GetUnitsData()
+    end)
+    if not ok or type(units) ~= "table" or next(units) == nil then
+        return false
+    end
+
+    return UnitsDataCacheReady == true
+        and UnitsDataCacheJobId == jobId
+        and type(UnitsDataCache) == "table"
+        and next(UnitsDataCache) ~= nil
+end
+
 function TryAutoStart()
     if not State.AutoStart then
         votedStart = false
@@ -7478,6 +7523,11 @@ function TryAutoStart()
     end
 
     if open then
+        if not IsAutoStartCharacterDataReady() then
+            UpdateAutoPlayStatus("Auto Start: Waiting for Character Data...", Color3.fromRGB(255, 200, 70))
+            return
+        end
+
         -- The game's own Yes button only calls EndpointsClient.invoke_server("vote_start"),
         -- so send that directly and retry every 2s until the vote closes.
         if os.clock() - lastVoteAttempt >= 2 then
