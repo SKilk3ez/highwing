@@ -6742,6 +6742,136 @@ function SetFreeCam(enabled)
 end
 
 -- Free Cam remains active across character respawns; it only ends when toggled off.
+-- Built-in Anime Adventures redemption list. Refresh this table when new codes are released.
+-- Codes are maintained by the Hub; game.lua exposes the redeem endpoint, not the live code list.
+local AnimeAdventuresCodes = {
+    "SWORDSMITH",
+    "2MILLIONFAVES",
+    "CELESTIALCOMPASSU21",
+    "SUMMERCOMEBACK",
+    "AACOMEBACK",
+}
+
+local ClaimCodesRunning = false
+local function InvokeRedeemCode(code)
+    local loaderModule = ReplicatedStorage:FindFirstChild("src") and ReplicatedStorage.src:FindFirstChild("Loader")
+    if not loaderModule then
+        return nil, "EndpointsClient unavailable"
+    end
+
+    local Loader = require(loaderModule)
+    local EndpointsClient = Loader.load_client_service(game, "EndpointsClient")
+    if not EndpointsClient or type(EndpointsClient.invoke_server) ~= "function" then
+        return nil, "EndpointsClient unavailable"
+    end
+
+    local response = table.pack(pcall(EndpointsClient.invoke_server, "redeem_code", code))
+    if not response[1] then
+        return nil, tostring(response[2])
+    end
+
+    local result, groupId = response[2], response[3]
+    if result == "needs_social" then
+        local localPlayer = Players.LocalPlayer
+        local groupService = game:GetService("GroupService")
+        local avatarEditorService = game:GetService("AvatarEditorService")
+        local joined = false
+
+        if groupId then
+            local groupOk, membership = pcall(function()
+                return localPlayer:GetJoinData()
+            end)
+            local checkOk, isMember = pcall(function()
+                return localPlayer:IsInGroupAsync(groupId)
+            end)
+            joined = checkOk and isMember == true
+            if not joined then
+                local promptOk, promptResult = pcall(function()
+                    return groupService:PromptJoinAsync(groupId)
+                end)
+                joined = promptOk and (
+                    promptResult == Enum.GroupMembershipStatus.Joined
+                    or promptResult == Enum.GroupMembershipStatus.AlreadyMember
+                )
+            end
+        end
+
+        if not joined then
+            return "needs_social", "Join the required group, then run Claim Codes again"
+        end
+
+        local favoriteOk, isFavorited = pcall(function()
+            return avatarEditorService:GetFavoriteAsync(game.PlaceId, Enum.AvatarItemType.Asset)
+        end)
+        if not (favoriteOk and isFavorited == true) then
+            local promptOk = pcall(function()
+                avatarEditorService:PromptSetFavorite(game.PlaceId, Enum.AvatarItemType.Asset, true)
+            end)
+            if not promptOk then
+                return "needs_social", "Could not open the favorite prompt"
+            end
+        end
+
+        local retry = table.pack(pcall(EndpointsClient.invoke_server, "redeem_code", code, true))
+        if not retry[1] then
+            return nil, tostring(retry[2])
+        end
+        return retry[2], retry[3]
+    end
+
+    return result, groupId
+end
+
+local function RunAutoClaimCodes()
+    if ClaimCodesRunning then return end
+    ClaimCodesRunning = true
+    local total = #AnimeAdventuresCodes
+    local successCount, alreadyCount, failedCount = 0, 0, 0
+
+    for index, code in ipairs(AnimeAdventuresCodes) do
+        if not State.AutoClaimCodes then break end
+        local ok, result, detail = pcall(InvokeRedeemCode, code)
+        local normalized = tostring(result or ""):lower()
+        if ok and (result == true or normalized == "success" or normalized == "redeemed") then
+            successCount = successCount + 1
+            print("[Octoput Hub] Redeemed code: " .. code)
+        elseif ok and (normalized:find("already", 1, true) or normalized:find("claimed", 1, true)) then
+            alreadyCount = alreadyCount + 1
+            print("[Octoput Hub] Already claimed: " .. code)
+        else
+            failedCount = failedCount + 1
+            warn("[Octoput Hub] Code " .. code .. " not redeemed: " .. tostring(detail or result))
+        end
+        if index < total then task.wait(1.25) end
+    end
+
+    print(string.format(
+        "[Octoput Hub] Claim Codes finished | Success: %d | Already claimed: %d | Failed/Unavailable: %d",
+        successCount, alreadyCount, failedCount
+    ))
+    ClaimCodesRunning = false
+    State.AutoClaimCodes = false
+    pcall(SaveConfig)
+    if AutoClaimCodesToggle then
+        local switch = AutoClaimCodesToggle:FindFirstChildWhichIsA("TextButton")
+        local indicator = switch and switch:FindFirstChild("Indicator")
+        if switch then
+            TweenService:Create(switch, TweenInfo.new(0.18), {BackgroundColor3 = Color3.fromRGB(45, 45, 58)}):Play()
+        end
+        if indicator then
+            TweenService:Create(indicator, TweenInfo.new(0.18), {Position = UDim2.new(0, 3, 0.5, -8)}):Play()
+        end
+    end
+end
+
+CreateSection(MiscPage, "CODE REDEEM", 0)
+AutoClaimCodesToggle = CreateToggle(MiscPage, "Claim All Active Codes (one-time)", "AutoClaimCodes", 1, function(isON)
+    if isON then
+        task.spawn(RunAutoClaimCodes)
+    end
+end)
+CreateHint(MiscPage, "Tick once to try every code in the built-in list. Already-claimed or expired codes are skipped/reported by the game. New codes must be added to the Hub's code list when released. Check the console for the result summary.", 2, 54)
+
 CreateToggle(MiscPage, "Blackscreen (reduce 3D render)", "BlackScreen", 1, function(isON)
     ApplyBlackScreen(isON)
 end)
