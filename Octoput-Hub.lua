@@ -527,6 +527,8 @@ State = {
     AntiAFK = true,
     AutoOpenPortal = false,
     AutoNextPortal = false,
+    AutoPortalHop = false,
+    PortalHopLastAdName = "",
     SelectedPortalTypes = {},
     SelectedPortalTiers = {},
     SelectedPortalModifiers = {},
@@ -674,6 +676,8 @@ function CopyStateForSave()
         AutoLeave = State.AutoLeave,
         AntiAFK = State.AntiAFK,
         AutoNextPortal = State.AutoNextPortal,
+        AutoPortalHop = State.AutoPortalHop,
+        PortalHopLastAdName = State.PortalHopLastAdName,
         SelectedPortalTypes = State.SelectedPortalTypes,
         SelectedPortalTiers = State.SelectedPortalTiers,
         SelectedPortalModifiers = State.SelectedPortalModifiers,
@@ -721,7 +725,7 @@ function ApplySavedTable(saved)
         "AutoPlace", "AutoUpgrade", "AutoUpgradeFarmFirst", "AutoBuffRotation",
         "AutoFindMatch", "AutoFindMistyMatch", "AutoEventQuests",
         "AutoClaimDailyQuests", "AutoClaimEventQuests", "AutoPickCards", "AutoReplay", "WebhookOnEnd", "BlackScreen", "PerformanceMode", "EnemyPerformanceMode", "AutoHideGUIOnExecute",
-        "PlaceHybridGround", "PlaceHybridHill", "AutoStart", "MainAutoReplay", "AutoNext", "AutoLeave", "AntiAFK",
+        "PlaceHybridGround", "PlaceHybridHill", "AutoStart", "MainAutoReplay", "AutoNext", "AutoLeave", "AntiAFK", "AutoPortalHop",
     }
     for _, key in ipairs(boolKeys) do
         if type(saved[key]) == "boolean" then
@@ -748,6 +752,7 @@ function ApplySavedTable(saved)
     if type(saved.AutoNextPortal) == "boolean" then
         State.AutoNextPortal = saved.AutoNextPortal
     end
+    if type(saved.PortalHopLastAdName) == "string" then State.PortalHopLastAdName = saved.PortalHopLastAdName end
     if type(saved.SelectedPortalTypes) == "table" then
         local selected = {}
         for key, value in pairs(saved.SelectedPortalTypes) do
@@ -5949,6 +5954,189 @@ SafeStartupStep("Portal tier UI", RefreshPortalTierUI)
 PortalRefreshButton.MouseButton1Click:Connect(RefreshPortalUI)
 CreateToggle(PortalPage, "Auto Open Portal", "AutoOpenPortal", 4)
 CreateToggle(PortalPage, "Auto Next Portal (Win / Lose)", "AutoNextPortal", 5)
+CreateToggle(PortalPage, "Auto Portal Hop (Explore)", "AutoPortalHop", 6)
+PortalHopStatus = CreateHint(PortalPage, "Auto Portal Hop: off. Select one or more tiers above.", 7, 34)
+
+-- Explore Portal hopping. The title is only a candidate filter; the actual
+-- portal tier is re-read from the destination server before joining.
+local PORTAL_HOP_SCAN_SECONDS = 20
+local PORTAL_HOP_SCAN_INTERVAL = 1
+local portalHopBusy = false
+
+local function PortalHopHasSelectedTiers()
+    for tier, enabled in pairs(State.SelectedPortalTiers or {}) do
+        if enabled == true and tonumber(tier) then return true end
+    end
+    return false
+end
+
+local function PortalHopTitleMatches(title)
+    title = tostring(title or "")
+    local low = string.lower(title)
+    local first, last = low:match("[t]%s*(%d+)%s*[%-%–]%s*[t]?%s*(%d+)")
+    if not first then first = low:match("tier%s*(%d+)") end
+    if not first then first = low:match("[t]%s*(%d+)") end
+    if not first then return false end
+    local minTier = tonumber(first)
+    local maxTier = tonumber(last) or minTier
+    if not minTier or not maxTier then return false end
+    if minTier > maxTier then minTier, maxTier = maxTier, minTier end
+    for tier, enabled in pairs(State.SelectedPortalTiers or {}) do
+        local n = tonumber(tier)
+        if enabled == true and n and n >= minTier and n <= maxTier then
+            return true
+        end
+    end
+    return false
+end
+
+local function PortalHopGetLobbyTier(lobby)
+    for _, key in ipairs({"portal_depth", "_portal_depth"}) do
+        local value = lobby:FindFirstChild(key)
+        if value and (value:IsA("IntValue") or value:IsA("NumberValue") or value:IsA("StringValue")) then
+            local tier = tonumber(value.Value)
+            if tier then return math.floor(tier) end
+        end
+        local attributeTier = tonumber(lobby:GetAttribute(key))
+        if attributeTier then return math.floor(attributeTier) end
+    end
+    local ok, service = pcall(function()
+        local Loader = require(ReplicatedStorage.src.Loader)
+        return Loader.load_client_service(game, "LobbyServiceClient")
+    end)
+    if ok and type(service) == "table" and type(service.more_lobby_params) == "table" then
+        local params = service.more_lobby_params[lobby.Name]
+        local data = type(params) == "table" and params._level_data or nil
+        if type(data) == "table" then
+            local tier = tonumber(data.portal_depth or data._portal_depth)
+            if tier then return math.floor(tier) end
+        end
+    end
+    return nil
+end
+
+local function PortalHopFindMatchingLobby()
+    local root = workspace:FindFirstChild("_PORTALS")
+    local lobbies = root and root:FindFirstChild("Lobbies")
+    if not lobbies then return nil, "Portal lobby folder is not ready." end
+    for _, lobby in ipairs(lobbies:GetChildren()) do
+        if CollectionService:HasTag(lobby, "portal_lobbies") then
+            local tier = PortalHopGetLobbyTier(lobby)
+            if tier and State.SelectedPortalTiers[tostring(tier)] == true then
+                return lobby, tier
+            end
+        end
+    end
+    return nil, "No matching portal found yet."
+end
+
+local function PortalHopWaitForPortal()
+    local deadline = os.clock() + PORTAL_HOP_SCAN_SECONDS
+    local lastMessage = 0
+    while IsOctoputRunActive() and State.AutoPortalHop and os.clock() < deadline do
+        local lobby, tier = PortalHopFindMatchingLobby()
+        if lobby then return lobby, tier end
+        local remaining = math.max(0, math.ceil(deadline - os.clock()))
+        if os.clock() - lastMessage >= 5 then
+            PortalHopStatus.Text = string.format("Scanning this server for a matching portal... %ds", remaining)
+            lastMessage = os.clock()
+        end
+        task.wait(PORTAL_HOP_SCAN_INTERVAL)
+    end
+    return nil
+end
+
+local function PortalHopSearchExplore()
+    local ok, response = pcall(function()
+        return InvokeEndpoint("hub_ads_page", {
+            tags = {"Portals"},
+            region = "All",
+            sort = "newest",
+            page = 1,
+            q = nil
+        })
+    end)
+    if not ok or type(response) ~= "table" or response.ok ~= true or type(response.ads) ~= "table" then
+        return nil, "Explore could not return Portal servers."
+    end
+    for _, ad in ipairs(response.ads) do
+        local name = tostring(ad.name or "")
+        local hasPortalTag = false
+        for _, tag in ipairs(ad.tags or {}) do
+            if tag == "Portals" then hasPortalTag = true break end
+        end
+        local isFull = tonumber(ad.count) and tonumber(ad.max) and tonumber(ad.count) >= tonumber(ad.max)
+        if hasPortalTag and not isFull and name ~= "" and name ~= State.PortalHopLastAdName
+            and PortalHopTitleMatches(name) and ad.id then
+            return ad
+        end
+    end
+    return nil, "No new Explore server title matches the selected tiers."
+end
+
+local function PortalHopRun()
+    if portalHopBusy or not State.AutoPortalHop then return end
+    if not PortalHopHasSelectedTiers() then
+        PortalHopStatus.Text = "Select at least one Tier before enabling Auto Portal Hop."
+        return
+    end
+    portalHopBusy = true
+    local ok, err = pcall(function()
+        -- Always allow a full 20-second grace period after each server load.
+        local lobby, tier = PortalHopWaitForPortal()
+        if not State.AutoPortalHop then return end
+        if lobby then
+            PortalHopStatus.Text = string.format("Matching Tier %d found. Joining portal...", tier)
+            local joined = InvokeEndpoint("request_join_lobby", lobby.Name)
+            if joined == false then
+                PortalHopStatus.Text = "Portal join request was rejected."
+            else
+                PortalHopStatus.Text = string.format("Joining Tier %d portal...", tier)
+            end
+            return
+        end
+
+        PortalHopStatus.Text = "No matching portal after 20s. Searching Explore: Portals..."
+        local ad, searchError = PortalHopSearchExplore()
+        if not ad then
+            PortalHopStatus.Text = tostring(searchError)
+            return
+        end
+        if not State.AutoPortalHop then return end
+        State.PortalHopLastAdName = tostring(ad.name or "")
+        SaveConfig()
+        PortalHopStatus.Text = "Joining Explore server: " .. State.PortalHopLastAdName
+        local result = InvokeEndpoint("hub_ad_join", ad.id)
+        if result ~= true then
+            PortalHopStatus.Text = "Explore join failed; will retry on next scan."
+        else
+            PortalHopStatus.Text = "Teleporting to " .. State.PortalHopLastAdName .. "..."
+        end
+    end)
+    if not ok then
+        PortalHopStatus.Text = "Auto Portal Hop error: " .. tostring(err)
+        warn("[Octoput Hub Portal Hop] " .. tostring(err))
+    end
+    portalHopBusy = false
+end
+
+StartManagedLoop(function()
+    local wasEnabled = false
+    while IsOctoputRunActive() do
+        if State.AutoPortalHop then
+            if not wasEnabled then
+                wasEnabled = true
+                task.spawn(PortalHopRun)
+            elseif not portalHopBusy then
+                task.spawn(PortalHopRun)
+            end
+        else
+            wasEnabled = false
+            PortalHopStatus.Text = "Auto Portal Hop: off."
+        end
+        task.wait(2)
+    end
+end)
 
 portalOpenBusy = false
 portalLastRefresh = 0
