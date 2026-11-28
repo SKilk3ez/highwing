@@ -6778,12 +6778,7 @@ local function InvokeRedeemCode(code)
         local joined = false
 
         if groupId then
-            local groupOk, membership = pcall(function()
-                return localPlayer:GetJoinData()
-            end)
-            local checkOk, isMember = pcall(function()
-                return localPlayer:IsInGroupAsync(groupId)
-            end)
+            local checkOk, isMember = pcall(localPlayer.IsInGroupAsync, localPlayer, groupId)
             joined = checkOk and isMember == true
             if not joined then
                 local promptOk, promptResult = pcall(function()
@@ -6797,19 +6792,34 @@ local function InvokeRedeemCode(code)
         end
 
         if not joined then
-            return "needs_social", "Join the required group, then run Claim Codes again"
+            return "needs_social", "Group membership was not confirmed"
         end
 
-        local favoriteOk, isFavorited = pcall(function()
-            return avatarEditorService:GetFavoriteAsync(game.PlaceId, Enum.AvatarItemType.Asset)
-        end)
-        if not (favoriteOk and isFavorited == true) then
-            local promptOk = pcall(function()
-                avatarEditorService:PromptSetFavorite(game.PlaceId, Enum.AvatarItemType.Asset, true)
+        local favorited = response[4] == true
+        if not favorited then
+            local favoriteCompleted = nil
+            local favoriteConnection = avatarEditorService.PromptSetFavoriteCompleted:Connect(function(promptResult)
+                favoriteCompleted = promptResult
             end)
-            if not promptOk then
-                return "needs_social", "Could not open the favorite prompt"
+            local promptOk = pcall(
+                avatarEditorService.PromptSetFavorite,
+                avatarEditorService,
+                game.PlaceId,
+                Enum.AvatarItemType.Asset,
+                true
+            )
+            local startedAt = os.clock()
+            while promptOk and favoriteCompleted == nil and os.clock() - startedAt < 60 do
+                task.wait(0.1)
             end
+            favoriteConnection:Disconnect()
+            favorited = promptOk
+                and favoriteCompleted ~= nil
+                and favoriteCompleted ~= Enum.AvatarPromptResult.PermissionDenied
+        end
+
+        if not favorited then
+            return "needs_social", "Game favorite was not confirmed"
         end
 
         local retry = table.pack(pcall(EndpointsClient.invoke_server, "redeem_code", code, true))
@@ -6864,13 +6874,14 @@ local function RunAutoClaimCodes()
     end
 end
 
-CreateSection(MiscPage, "CODE REDEEM", 0)
-AutoClaimCodesToggle = CreateToggle(MiscPage, "Claim All Active Codes (one-time)", "AutoClaimCodes", 1, function(isON)
+State.AutoClaimCodes = false
+CreateSection(MiscPage, "CODE REDEEM", 20)
+AutoClaimCodesToggle = CreateToggle(MiscPage, "Claim All Active Codes (one-time)", "AutoClaimCodes", 21, function(isON)
     if isON then
         task.spawn(RunAutoClaimCodes)
     end
 end)
-CreateHint(MiscPage, "Tick once to try every code in the built-in list. Already-claimed or expired codes are skipped/reported by the game. New codes must be added to the Hub's code list when released. Check the console for the result summary.", 2, 54)
+CreateHint(MiscPage, "Tick once to try every code in the built-in list. Already-claimed or expired codes are skipped/reported by the game. New codes must be added to the Hub's code list when released. Check the console for the result summary.", 22, 54)
 
 CreateToggle(MiscPage, "Blackscreen (reduce 3D render)", "BlackScreen", 1, function(isON)
     ApplyBlackScreen(isON)
