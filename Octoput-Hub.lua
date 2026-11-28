@@ -529,6 +529,7 @@ State = {
     AutoNextPortal = false,
     AutoPortalHop = false,
     PortalHopLastAdName = "",
+    PortalHopJoinedJobId = "",
     SelectedPortalTypes = {},
     SelectedPortalTiers = {},
     SelectedPortalModifiers = {},
@@ -678,6 +679,7 @@ function CopyStateForSave()
         AutoNextPortal = State.AutoNextPortal,
         AutoPortalHop = State.AutoPortalHop,
         PortalHopLastAdName = State.PortalHopLastAdName,
+        PortalHopJoinedJobId = State.PortalHopJoinedJobId,
         SelectedPortalTypes = State.SelectedPortalTypes,
         SelectedPortalTiers = State.SelectedPortalTiers,
         SelectedPortalModifiers = State.SelectedPortalModifiers,
@@ -753,6 +755,7 @@ function ApplySavedTable(saved)
         State.AutoNextPortal = saved.AutoNextPortal
     end
     if type(saved.PortalHopLastAdName) == "string" then State.PortalHopLastAdName = saved.PortalHopLastAdName end
+    if type(saved.PortalHopJoinedJobId) == "string" then State.PortalHopJoinedJobId = saved.PortalHopJoinedJobId end
     if type(saved.SelectedPortalTypes) == "table" then
         local selected = {}
         for key, value in pairs(saved.SelectedPortalTypes) do
@@ -6047,28 +6050,33 @@ local function PortalHopWaitForPortal()
 end
 
 local function PortalHopSearchExplore()
-    local ok, response = pcall(function()
-        return InvokeEndpoint("hub_ads_page", {
-            tags = {"Portals"},
-            region = "All",
-            sort = "newest",
-            page = 1,
-            q = nil
-        })
-    end)
-    if not ok or type(response) ~= "table" or response.ok ~= true or type(response.ads) ~= "table" then
-        return nil, "Explore could not return Portal servers."
-    end
-    for _, ad in ipairs(response.ads) do
-        local name = tostring(ad.name or "")
-        local hasPortalTag = false
-        for _, tag in ipairs(ad.tags or {}) do
-            if tag == "Portals" then hasPortalTag = true break end
+    local pagesToCheck = 1
+    for page = 1, pagesToCheck do
+        local ok, response = pcall(function()
+            return InvokeEndpoint("hub_ads_page", {
+                tags = {"Portals"},
+                region = "All",
+                sort = "newest",
+                page = page,
+                q = nil
+            })
+        end)
+        if not ok or type(response) ~= "table" or response.ok ~= true or type(response.ads) ~= "table" then
+            return nil, "Explore could not return Portal servers."
         end
-        local isFull = tonumber(ad.count) and tonumber(ad.max) and tonumber(ad.count) >= tonumber(ad.max)
-        if hasPortalTag and not isFull and name ~= "" and name ~= State.PortalHopLastAdName
-            and PortalHopTitleMatches(name) and ad.id then
-            return ad
+        pagesToCheck = math.max(1, math.min(tonumber(response.pages) or 1, 5))
+        for _, ad in ipairs(response.ads) do
+            local name = tostring(ad.name or "")
+            local hasPortalTag = false
+            for _, tag in ipairs(ad.tags or {}) do
+                if tag == "Portals" then hasPortalTag = true break end
+            end
+            local count, maxPlayers = tonumber(ad.count), tonumber(ad.max)
+            local isFull = count and maxPlayers and count >= maxPlayers
+            if hasPortalTag and not isFull and name ~= "" and name ~= State.PortalHopLastAdName
+                and PortalHopTitleMatches(name) and ad.id then
+                return ad
+            end
         end
     end
     return nil, "No new Explore server title matches the selected tiers."
@@ -6076,6 +6084,7 @@ end
 
 local function PortalHopRun()
     if portalHopBusy or not State.AutoPortalHop then return end
+    if State.PortalHopJoinedJobId == tostring(game.JobId or "") then return end
     if not PortalHopHasSelectedTiers() then
         PortalHopStatus.Text = "Select at least one Tier before enabling Auto Portal Hop."
         return
@@ -6091,6 +6100,8 @@ local function PortalHopRun()
             if joined == false then
                 PortalHopStatus.Text = "Portal join request was rejected."
             else
+                State.PortalHopJoinedJobId = tostring(game.JobId or "")
+                SaveConfig()
                 PortalHopStatus.Text = string.format("Joining Tier %d portal...", tier)
             end
             return
