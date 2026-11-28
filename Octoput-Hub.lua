@@ -5958,7 +5958,43 @@ PortalRefreshButton.MouseButton1Click:Connect(RefreshPortalUI)
 CreateToggle(PortalPage, "Auto Open Portal", "AutoOpenPortal", 4)
 CreateToggle(PortalPage, "Auto Next Portal (Win / Lose)", "AutoNextPortal", 5)
 CreateToggle(PortalPage, "Auto Portal Hop (Explore)", "AutoPortalHop", 6)
-PortalHopStatus = CreateHint(PortalPage, "Auto Portal Hop: off. Select one or more tiers above.", 7, 34)
+PortalHopStatus = CreateHint(PortalPage, "Auto Portal Hop: off. Select one or more tiers above. Party invites are auto-accepted while hopping.", 7, 34)
+
+-- Accept incoming party invitations only while Auto Portal Hop is enabled.
+-- The game itself uses the same endpoint and payload for its Accept button.
+local partyInviteAutoAcceptConnected = false
+StartManagedLoop(function()
+    while IsOctoputRunActive() and not partyInviteAutoAcceptConnected do
+        local ok, connected = pcall(function()
+            local loaderModule = ReplicatedStorage:FindFirstChild("src") and ReplicatedStorage.src:FindFirstChild("Loader")
+            if not loaderModule then return false end
+            local Loader = require(loaderModule)
+            local EndpointsClient = Loader.load_client_service(game, "EndpointsClient")
+            if not EndpointsClient or type(EndpointsClient.connect_endpoint) ~= "function" then
+                return false
+            end
+            EndpointsClient.connect_endpoint("party_invite_received", function(inviter)
+                if not State.AutoPortalHop then return end
+                if typeof(inviter) ~= "Instance" or not inviter:IsA("Player") or not inviter.Parent then return end
+                task.spawn(function()
+                    local accepted, acceptError = pcall(function()
+                        return InvokeEndpoint("party_respond_invite", inviter, true)
+                    end)
+                    if accepted then
+                        PortalHopStatus.Text = "Accepted party invite from @" .. tostring(inviter.Name)
+                    else
+                        warn("[Octoput Hub Portal Hop] Party invite accept failed: " .. tostring(acceptError))
+                    end
+                end)
+            end)
+            return true
+        end)
+        if ok and connected then
+            partyInviteAutoAcceptConnected = true
+        end
+        if not partyInviteAutoAcceptConnected then task.wait(2) end
+    end
+end)
 
 -- Explore Portal hopping. The title is only a candidate filter; the actual
 -- portal tier is re-read from the destination server before joining.
