@@ -5998,8 +5998,12 @@ end)
 
 -- Explore Portal hopping. The title is only a candidate filter; the actual
 -- portal tier is re-read from the destination server before joining.
-local PORTAL_HOP_SCAN_SECONDS = 20
-local PORTAL_HOP_SCAN_INTERVAL = 1
+-- Allow the destination client to finish loading, then give portal objects time
+-- to replicate before starting the full scan window.
+local PORTAL_HOP_READY_WAIT_SECONDS = 90
+local PORTAL_HOP_POST_READY_GRACE_SECONDS = 15
+local PORTAL_HOP_SCAN_SECONDS = 60
+local PORTAL_HOP_SCAN_INTERVAL = 2
 local portalHopBusy = false
 
 local function PortalHopHasSelectedTiers()
@@ -6069,7 +6073,31 @@ local function PortalHopFindMatchingLobby()
     return nil, "No matching portal found yet."
 end
 
+local function PortalHopWaitForClientReady()
+    local deadline = os.clock() + PORTAL_HOP_READY_WAIT_SECONDS
+    while IsOctoputRunActive() and State.AutoPortalHop and os.clock() < deadline do
+        local character = player.Character
+        local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if game:IsLoaded() and playerGui and playerGui.Parent and rootPart and humanoid then
+            PortalHopStatus.Text = "Map loaded. Waiting 15s for portals to appear..."
+            local graceDeadline = os.clock() + PORTAL_HOP_POST_READY_GRACE_SECONDS
+            while IsOctoputRunActive() and State.AutoPortalHop and os.clock() < graceDeadline do
+                task.wait(0.5)
+            end
+            return IsOctoputRunActive() and State.AutoPortalHop
+        end
+        PortalHopStatus.Text = "Waiting for destination map and character to load..."
+        task.wait(1)
+    end
+    if IsOctoputRunActive() and State.AutoPortalHop then
+        PortalHopStatus.Text = "Destination map did not finish loading in time; skipping this server."
+    end
+    return false
+end
+
 local function PortalHopWaitForPortal()
+    if not PortalHopWaitForClientReady() then return nil end
     local deadline = os.clock() + PORTAL_HOP_SCAN_SECONDS
     local lastMessage = 0
     while IsOctoputRunActive() and State.AutoPortalHop and os.clock() < deadline do
@@ -6129,7 +6157,7 @@ local function PortalHopRun()
     end
     portalHopBusy = true
     local ok, err = pcall(function()
-        -- Always allow a full 20-second grace period after each server load.
+        -- Wait for the client/map, allow portal replication, then scan for up to 60 seconds.
         local lobby, tier = PortalHopWaitForPortal()
         if not State.AutoPortalHop then return end
         if lobby then
@@ -6145,7 +6173,7 @@ local function PortalHopRun()
             return
         end
 
-        PortalHopStatus.Text = "No matching portal after 20s. Searching Explore: Portals..."
+        PortalHopStatus.Text = "No matching portal after 60s. Searching Explore: Portals..."
         local ad, searchError = PortalHopSearchExplore()
         if not ad then
             PortalHopStatus.Text = tostring(searchError)
