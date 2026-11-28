@@ -6051,7 +6051,8 @@ end
 
 local function PortalHopSearchExplore()
     local pagesToCheck = 1
-    for page = 1, pagesToCheck do
+    local page = 1
+    while page <= pagesToCheck do
         local ok, response = pcall(function()
             return InvokeEndpoint("hub_ads_page", {
                 tags = {"Portals"},
@@ -6078,6 +6079,7 @@ local function PortalHopSearchExplore()
                 return ad
             end
         end
+        page = page + 1
     end
     return nil, "No new Explore server title matches the selected tiers."
 end
