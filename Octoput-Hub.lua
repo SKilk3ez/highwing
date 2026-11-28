@@ -6836,28 +6836,33 @@ local function RunAutoClaimCodes()
     if ClaimCodesRunning then return end
     ClaimCodesRunning = true
     local total = #AnimeAdventuresCodes
-    local successCount, alreadyCount, failedCount = 0, 0, 0
+    local confirmedCount, alreadyCount, attemptedCount, failedCount = 0, 0, 0, 0
 
     for index, code in ipairs(AnimeAdventuresCodes) do
         if not State.AutoClaimCodes then break end
         local ok, result, detail = pcall(InvokeRedeemCode, code)
         local normalized = tostring(result or ""):lower()
         if ok and (result == true or normalized == "success" or normalized == "redeemed") then
-            successCount = successCount + 1
-            print("[Octoput Hub] Redeemed code: " .. code)
+            confirmedCount = confirmedCount + 1
+            print("[Octoput Hub] Server confirmed redemption: " .. code)
         elseif ok and (normalized:find("already", 1, true) or normalized:find("claimed", 1, true)) then
             alreadyCount = alreadyCount + 1
             print("[Octoput Hub] Already claimed: " .. code)
+        elseif ok and result ~= "needs_social" then
+            -- The game's own redemption UI does not interpret normal endpoint replies;
+            -- count the request as submitted rather than claiming it definitely succeeded.
+            attemptedCount = attemptedCount + 1
+            print("[Octoput Hub] Redemption request submitted: " .. code .. " | Response: " .. tostring(result))
         else
             failedCount = failedCount + 1
-            warn("[Octoput Hub] Code " .. code .. " not redeemed: " .. tostring(detail or result))
+            warn("[Octoput Hub] Code " .. code .. " not submitted: " .. tostring(detail or result))
         end
         if index < total then task.wait(1.25) end
     end
 
     print(string.format(
-        "[Octoput Hub] Claim Codes finished | Success: %d | Already claimed: %d | Failed/Unavailable: %d",
-        successCount, alreadyCount, failedCount
+        "[Octoput Hub] Claim Codes finished | Confirmed: %d | Already claimed: %d | Submitted/unconfirmed: %d | Failed: %d",
+        confirmedCount, alreadyCount, attemptedCount, failedCount
     ))
     ClaimCodesRunning = false
     State.AutoClaimCodes = false
