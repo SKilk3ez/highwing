@@ -527,6 +527,9 @@ State = {
     AntiAFK = true,
     AutoOpenPortal = false,
     AutoNextPortal = false,
+    AutoPortalHop = false,
+    PortalHopLastAdName = "",
+    PortalHopJoinedJobId = "",
     SelectedPortalTypes = {},
     SelectedPortalTiers = {},
     SelectedPortalModifiers = {},
@@ -674,6 +677,9 @@ function CopyStateForSave()
         AutoLeave = State.AutoLeave,
         AntiAFK = State.AntiAFK,
         AutoNextPortal = State.AutoNextPortal,
+        AutoPortalHop = State.AutoPortalHop,
+        PortalHopLastAdName = State.PortalHopLastAdName,
+        PortalHopJoinedJobId = State.PortalHopJoinedJobId,
         SelectedPortalTypes = State.SelectedPortalTypes,
         SelectedPortalTiers = State.SelectedPortalTiers,
         SelectedPortalModifiers = State.SelectedPortalModifiers,
@@ -721,7 +727,7 @@ function ApplySavedTable(saved)
         "AutoPlace", "AutoUpgrade", "AutoUpgradeFarmFirst", "AutoBuffRotation",
         "AutoFindMatch", "AutoFindMistyMatch", "AutoEventQuests",
         "AutoClaimDailyQuests", "AutoClaimEventQuests", "AutoPickCards", "AutoReplay", "WebhookOnEnd", "BlackScreen", "PerformanceMode", "EnemyPerformanceMode", "AutoHideGUIOnExecute",
-        "PlaceHybridGround", "PlaceHybridHill", "AutoStart", "MainAutoReplay", "AutoNext", "AutoLeave", "AntiAFK",
+        "PlaceHybridGround", "PlaceHybridHill", "AutoStart", "MainAutoReplay", "AutoNext", "AutoLeave", "AntiAFK", "AutoPortalHop",
     }
     for _, key in ipairs(boolKeys) do
         if type(saved[key]) == "boolean" then
@@ -748,6 +754,8 @@ function ApplySavedTable(saved)
     if type(saved.AutoNextPortal) == "boolean" then
         State.AutoNextPortal = saved.AutoNextPortal
     end
+    if type(saved.PortalHopLastAdName) == "string" then State.PortalHopLastAdName = saved.PortalHopLastAdName end
+    if type(saved.PortalHopJoinedJobId) == "string" then State.PortalHopJoinedJobId = saved.PortalHopJoinedJobId end
     if type(saved.SelectedPortalTypes) == "table" then
         local selected = {}
         for key, value in pairs(saved.SelectedPortalTypes) do
@@ -4996,10 +5004,44 @@ CreateToggle(MainPage, "Auto Replay", "MainAutoReplay", 2)
 CreateToggle(MainPage, "Auto Next", "AutoNext", 3)
 CreateToggle(MainPage, "Auto Leave", "AutoLeave", 4)
 
+-- Daily Challenge matchmaking: one explicit request per click, with a cooldown
+-- and lobby/queue guards to avoid duplicate requests.
+dailyChallengeMatchmakingBusy = false
+dailyChallengeMatchmakingLastRequest = 0
+CreateButton(MainPage, "Daily Challenge (Matchmaking)", 5, function()
+    if dailyChallengeMatchmakingBusy then
+        return
+    end
+    if not IsInLobby() then
+        warn("[OctoputHub Daily Challenge] Return to the lobby before queueing.")
+        return
+    end
+    if IsMatchmaking() then
+        warn("[OctoputHub Daily Challenge] Already in a matchmaking queue or lobby.")
+        return
+    end
+
+    local now = os.clock()
+    if now - dailyChallengeMatchmakingLastRequest < 10 then
+        return
+    end
+
+    dailyChallengeMatchmakingLastRequest = now
+    dailyChallengeMatchmakingBusy = true
+    local ok, result = pcall(InvokeEndpoint, "request_matchmaking", "__DAILY_CHALLENGE")
+    dailyChallengeMatchmakingBusy = false
+
+    if not ok or result == false or result == nil then
+        warn("[OctoputHub Daily Challenge] Matchmaking request failed: " .. tostring(result))
+        return
+    end
+    print("[OctoputHub Daily Challenge] Matchmaking request sent.")
+end)
+
 -- Manual Return to Lobby button, using the game's own flow (party confirmation
 -- and private-server destination prompt are handled by TeleportServiceClient).
 returningToLobby = false
-CreateButton(MainPage, "Return to Lobby", 5, function()
+CreateButton(MainPage, "Return to Lobby", 6, function()
     if returningToLobby then
         return
     end
@@ -5915,6 +5957,199 @@ SafeStartupStep("Portal tier UI", RefreshPortalTierUI)
 PortalRefreshButton.MouseButton1Click:Connect(RefreshPortalUI)
 CreateToggle(PortalPage, "Auto Open Portal", "AutoOpenPortal", 4)
 CreateToggle(PortalPage, "Auto Next Portal (Win / Lose)", "AutoNextPortal", 5)
+CreateToggle(PortalPage, "Auto Portal Hop (Explore)", "AutoPortalHop", 6)
+PortalHopStatus = CreateHint(PortalPage, "Auto Portal Hop: off. Select one or more tiers above.", 7, 34)
+
+-- Explore Portal hopping. The title is only a candidate filter; the actual
+-- portal tier is re-read from the destination server before joining.
+local PORTAL_HOP_SCAN_SECONDS = 20
+local PORTAL_HOP_SCAN_INTERVAL = 1
+local portalHopBusy = false
+
+local function PortalHopHasSelectedTiers()
+    for tier, enabled in pairs(State.SelectedPortalTiers or {}) do
+        if enabled == true and tonumber(tier) then return true end
+    end
+    return false
+end
+
+local function PortalHopTitleMatches(title)
+    title = tostring(title or "")
+    local low = string.lower(title)
+    local first, last = low:match("[t]%s*(%d+)%s*[%-%–]%s*[t]?%s*(%d+)")
+    if not first then first = low:match("tier%s*(%d+)") end
+    if not first then first = low:match("[t]%s*(%d+)") end
+    if not first then return false end
+    local minTier = tonumber(first)
+    local maxTier = tonumber(last) or minTier
+    if not minTier or not maxTier then return false end
+    if minTier > maxTier then minTier, maxTier = maxTier, minTier end
+    for tier, enabled in pairs(State.SelectedPortalTiers or {}) do
+        local n = tonumber(tier)
+        if enabled == true and n and n >= minTier and n <= maxTier then
+            return true
+        end
+    end
+    return false
+end
+
+local function PortalHopGetLobbyTier(lobby)
+    for _, key in ipairs({"portal_depth", "_portal_depth"}) do
+        local value = lobby:FindFirstChild(key)
+        if value and (value:IsA("IntValue") or value:IsA("NumberValue") or value:IsA("StringValue")) then
+            local tier = tonumber(value.Value)
+            if tier then return math.floor(tier) end
+        end
+        local attributeTier = tonumber(lobby:GetAttribute(key))
+        if attributeTier then return math.floor(attributeTier) end
+    end
+    local ok, service = pcall(function()
+        local Loader = require(ReplicatedStorage.src.Loader)
+        return Loader.load_client_service(game, "LobbyServiceClient")
+    end)
+    if ok and type(service) == "table" and type(service.more_lobby_params) == "table" then
+        local params = service.more_lobby_params[lobby.Name]
+        local data = type(params) == "table" and params._level_data or nil
+        if type(data) == "table" then
+            local tier = tonumber(data.portal_depth or data._portal_depth)
+            if tier then return math.floor(tier) end
+        end
+    end
+    return nil
+end
+
+local function PortalHopFindMatchingLobby()
+    local root = workspace:FindFirstChild("_PORTALS")
+    local lobbies = root and root:FindFirstChild("Lobbies")
+    if not lobbies then return nil, "Portal lobby folder is not ready." end
+    for _, lobby in ipairs(lobbies:GetChildren()) do
+        if CollectionService:HasTag(lobby, "portal_lobbies") then
+            local tier = PortalHopGetLobbyTier(lobby)
+            if tier and State.SelectedPortalTiers[tostring(tier)] == true then
+                return lobby, tier
+            end
+        end
+    end
+    return nil, "No matching portal found yet."
+end
+
+local function PortalHopWaitForPortal()
+    local deadline = os.clock() + PORTAL_HOP_SCAN_SECONDS
+    local lastMessage = 0
+    while IsOctoputRunActive() and State.AutoPortalHop and os.clock() < deadline do
+        local lobby, tier = PortalHopFindMatchingLobby()
+        if lobby then return lobby, tier end
+        local remaining = math.max(0, math.ceil(deadline - os.clock()))
+        if os.clock() - lastMessage >= 5 then
+            PortalHopStatus.Text = string.format("Scanning this server for a matching portal... %ds", remaining)
+            lastMessage = os.clock()
+        end
+        task.wait(PORTAL_HOP_SCAN_INTERVAL)
+    end
+    return nil
+end
+
+local function PortalHopSearchExplore()
+    local pagesToCheck = 1
+    local page = 1
+    while page <= pagesToCheck do
+        local ok, response = pcall(function()
+            return InvokeEndpoint("hub_ads_page", {
+                tags = {"Portals"},
+                region = "All",
+                sort = "newest",
+                page = page,
+                q = nil
+            })
+        end)
+        if not ok or type(response) ~= "table" or response.ok ~= true or type(response.ads) ~= "table" then
+            return nil, "Explore could not return Portal servers."
+        end
+        pagesToCheck = math.max(1, math.min(tonumber(response.pages) or 1, 5))
+        for _, ad in ipairs(response.ads) do
+            local name = tostring(ad.name or "")
+            local hasPortalTag = false
+            for _, tag in ipairs(ad.tags or {}) do
+                if tag == "Portals" then hasPortalTag = true break end
+            end
+            local count, maxPlayers = tonumber(ad.count), tonumber(ad.max)
+            local isFull = count and maxPlayers and count >= maxPlayers
+            if hasPortalTag and not isFull and name ~= "" and name ~= State.PortalHopLastAdName
+                and PortalHopTitleMatches(name) and ad.id then
+                return ad
+            end
+        end
+        page = page + 1
+    end
+    return nil, "No new Explore server title matches the selected tiers."
+end
+
+local function PortalHopRun()
+    if portalHopBusy or not State.AutoPortalHop then return end
+    if State.PortalHopJoinedJobId == tostring(game.JobId or "") then return end
+    if not PortalHopHasSelectedTiers() then
+        PortalHopStatus.Text = "Select at least one Tier before enabling Auto Portal Hop."
+        return
+    end
+    portalHopBusy = true
+    local ok, err = pcall(function()
+        -- Always allow a full 20-second grace period after each server load.
+        local lobby, tier = PortalHopWaitForPortal()
+        if not State.AutoPortalHop then return end
+        if lobby then
+            PortalHopStatus.Text = string.format("Matching Tier %d found. Joining portal...", tier)
+            local joined = InvokeEndpoint("request_join_lobby", lobby.Name)
+            if joined == false then
+                PortalHopStatus.Text = "Portal join request was rejected."
+            else
+                State.PortalHopJoinedJobId = tostring(game.JobId or "")
+                SaveConfig()
+                PortalHopStatus.Text = string.format("Joining Tier %d portal...", tier)
+            end
+            return
+        end
+
+        PortalHopStatus.Text = "No matching portal after 20s. Searching Explore: Portals..."
+        local ad, searchError = PortalHopSearchExplore()
+        if not ad then
+            PortalHopStatus.Text = tostring(searchError)
+            return
+        end
+        if not State.AutoPortalHop then return end
+        State.PortalHopLastAdName = tostring(ad.name or "")
+        SaveConfig()
+        PortalHopStatus.Text = "Joining Explore server: " .. State.PortalHopLastAdName
+        local result = InvokeEndpoint("hub_ad_join", ad.id)
+        if result ~= true then
+            PortalHopStatus.Text = "Explore join failed; will retry on next scan."
+        else
+            PortalHopStatus.Text = "Teleporting to " .. State.PortalHopLastAdName .. "..."
+        end
+    end)
+    if not ok then
+        PortalHopStatus.Text = "Auto Portal Hop error: " .. tostring(err)
+        warn("[Octoput Hub Portal Hop] " .. tostring(err))
+    end
+    portalHopBusy = false
+end
+
+StartManagedLoop(function()
+    local wasEnabled = false
+    while IsOctoputRunActive() do
+        if State.AutoPortalHop then
+            if not wasEnabled then
+                wasEnabled = true
+                task.spawn(PortalHopRun)
+            elseif not portalHopBusy then
+                task.spawn(PortalHopRun)
+            end
+        else
+            wasEnabled = false
+            PortalHopStatus.Text = "Auto Portal Hop: off."
+        end
+        task.wait(2)
+    end
+end)
 
 portalOpenBusy = false
 portalLastRefresh = 0
@@ -6742,6 +6977,152 @@ function SetFreeCam(enabled)
 end
 
 -- Free Cam remains active across character respawns; it only ends when toggled off.
+-- Built-in Anime Adventures redemption list. Refresh this table when new codes are released.
+-- Codes are maintained by the Hub; game.lua exposes the redeem endpoint, not the live code list.
+local AnimeAdventuresCodes = {
+    "SWORDSMITH",
+    "2MILLIONFAVES",
+    "CELESTIALCOMPASSU21",
+    "SUMMERCOMEBACK",
+    "AACOMEBACK",
+}
+
+local ClaimCodesRunning = false
+local function InvokeRedeemCode(code)
+    local loaderModule = ReplicatedStorage:FindFirstChild("src") and ReplicatedStorage.src:FindFirstChild("Loader")
+    if not loaderModule then
+        return nil, "EndpointsClient unavailable"
+    end
+
+    local Loader = require(loaderModule)
+    local EndpointsClient = Loader.load_client_service(game, "EndpointsClient")
+    if not EndpointsClient or type(EndpointsClient.invoke_server) ~= "function" then
+        return nil, "EndpointsClient unavailable"
+    end
+
+    local response = table.pack(pcall(EndpointsClient.invoke_server, "redeem_code", code))
+    if not response[1] then
+        return nil, tostring(response[2])
+    end
+
+    local result, groupId = response[2], response[3]
+    if result == "needs_social" then
+        local localPlayer = Players.LocalPlayer
+        local groupService = game:GetService("GroupService")
+        local avatarEditorService = game:GetService("AvatarEditorService")
+        local joined = false
+
+        if groupId then
+            local checkOk, isMember = pcall(localPlayer.IsInGroupAsync, localPlayer, groupId)
+            joined = checkOk and isMember == true
+            if not joined then
+                local promptOk, promptResult = pcall(function()
+                    return groupService:PromptJoinAsync(groupId)
+                end)
+                joined = promptOk and (
+                    promptResult == Enum.GroupMembershipStatus.Joined
+                    or promptResult == Enum.GroupMembershipStatus.AlreadyMember
+                )
+            end
+        end
+
+        if not joined then
+            return "needs_social", "Group membership was not confirmed"
+        end
+
+        local favorited = response[4] == true
+        if not favorited then
+            local favoriteCompleted = nil
+            local favoriteConnection = avatarEditorService.PromptSetFavoriteCompleted:Connect(function(promptResult)
+                favoriteCompleted = promptResult
+            end)
+            local promptOk = pcall(
+                avatarEditorService.PromptSetFavorite,
+                avatarEditorService,
+                game.PlaceId,
+                Enum.AvatarItemType.Asset,
+                true
+            )
+            local startedAt = os.clock()
+            while promptOk and favoriteCompleted == nil and os.clock() - startedAt < 60 do
+                task.wait(0.1)
+            end
+            favoriteConnection:Disconnect()
+            favorited = promptOk
+                and favoriteCompleted ~= nil
+                and favoriteCompleted ~= Enum.AvatarPromptResult.PermissionDenied
+        end
+
+        if not favorited then
+            return "needs_social", "Game favorite was not confirmed"
+        end
+
+        local retry = table.pack(pcall(EndpointsClient.invoke_server, "redeem_code", code, true))
+        if not retry[1] then
+            return nil, tostring(retry[2])
+        end
+        return retry[2], retry[3]
+    end
+
+    return result, groupId
+end
+
+local function RunAutoClaimCodes()
+    if ClaimCodesRunning then return end
+    ClaimCodesRunning = true
+    local total = #AnimeAdventuresCodes
+    local confirmedCount, alreadyCount, attemptedCount, failedCount = 0, 0, 0, 0
+
+    for index, code in ipairs(AnimeAdventuresCodes) do
+        if not State.AutoClaimCodes then break end
+        local ok, result, detail = pcall(InvokeRedeemCode, code)
+        local normalized = tostring(result or ""):lower()
+        if ok and (result == true or normalized == "success" or normalized == "redeemed") then
+            confirmedCount = confirmedCount + 1
+            print("[Octoput Hub] Server confirmed redemption: " .. code)
+        elseif ok and (normalized:find("already", 1, true) or normalized:find("claimed", 1, true)) then
+            alreadyCount = alreadyCount + 1
+            print("[Octoput Hub] Already claimed: " .. code)
+        elseif ok and result ~= "needs_social" and not (result == nil and detail ~= nil) then
+            -- The game's own redemption UI does not interpret normal endpoint replies;
+            -- count the request as submitted rather than claiming it definitely succeeded.
+            attemptedCount = attemptedCount + 1
+            print("[Octoput Hub] Redemption request submitted: " .. code .. " | Response: " .. tostring(result))
+        else
+            failedCount = failedCount + 1
+            warn("[Octoput Hub] Code " .. code .. " not submitted: " .. tostring(detail or result))
+        end
+        if index < total then task.wait(1.25) end
+    end
+
+    print(string.format(
+        "[Octoput Hub] Claim Codes finished | Confirmed: %d | Already claimed: %d | Submitted/unconfirmed: %d | Failed: %d",
+        confirmedCount, alreadyCount, attemptedCount, failedCount
+    ))
+    ClaimCodesRunning = false
+    State.AutoClaimCodes = false
+    pcall(SaveConfig)
+    if AutoClaimCodesToggle then
+        local switch = AutoClaimCodesToggle:FindFirstChildWhichIsA("TextButton")
+        local indicator = switch and switch:FindFirstChild("Indicator")
+        if switch then
+            TweenService:Create(switch, TweenInfo.new(0.18), {BackgroundColor3 = Color3.fromRGB(45, 45, 58)}):Play()
+        end
+        if indicator then
+            TweenService:Create(indicator, TweenInfo.new(0.18), {Position = UDim2.new(0, 3, 0.5, -8)}):Play()
+        end
+    end
+end
+
+State.AutoClaimCodes = false
+CreateSection(MiscPage, "CODE REDEEM", 20)
+AutoClaimCodesToggle = CreateToggle(MiscPage, "Claim All Active Codes (one-time)", "AutoClaimCodes", 21, function(isON)
+    if isON then
+        task.spawn(RunAutoClaimCodes)
+    end
+end)
+CreateHint(MiscPage, "Tick once to try every code in the built-in list. Already-claimed or expired codes are skipped/reported by the game. New codes must be added to the Hub's code list when released. Check the console for the result summary.", 22, 54)
+
 CreateToggle(MiscPage, "Blackscreen (reduce 3D render)", "BlackScreen", 1, function(isON)
     ApplyBlackScreen(isON)
 end)
