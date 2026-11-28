@@ -4996,10 +4996,44 @@ CreateToggle(MainPage, "Auto Replay", "MainAutoReplay", 2)
 CreateToggle(MainPage, "Auto Next", "AutoNext", 3)
 CreateToggle(MainPage, "Auto Leave", "AutoLeave", 4)
 
+-- Daily Challenge matchmaking: one explicit request per click, with a cooldown
+-- and lobby/queue guards to avoid duplicate requests.
+dailyChallengeMatchmakingBusy = false
+dailyChallengeMatchmakingLastRequest = 0
+CreateButton(MainPage, "Daily Challenge (Matchmaking)", 5, function()
+    if dailyChallengeMatchmakingBusy then
+        return
+    end
+    if not IsInLobby() then
+        warn("[OctoputHub Daily Challenge] Return to the lobby before queueing.")
+        return
+    end
+    if IsMatchmaking() then
+        warn("[OctoputHub Daily Challenge] Already in a matchmaking queue or lobby.")
+        return
+    end
+
+    local now = os.clock()
+    if now - dailyChallengeMatchmakingLastRequest < 10 then
+        return
+    end
+
+    dailyChallengeMatchmakingLastRequest = now
+    dailyChallengeMatchmakingBusy = true
+    local ok, result = pcall(InvokeEndpoint, "request_matchmaking", "__DAILY_CHALLENGE")
+    dailyChallengeMatchmakingBusy = false
+
+    if not ok or result == false or result == nil then
+        warn("[OctoputHub Daily Challenge] Matchmaking request failed: " .. tostring(result))
+        return
+    end
+    print("[OctoputHub Daily Challenge] Matchmaking request sent.")
+end)
+
 -- Manual Return to Lobby button, using the game's own flow (party confirmation
 -- and private-server destination prompt are handled by TeleportServiceClient).
 returningToLobby = false
-CreateButton(MainPage, "Return to Lobby", 5, function()
+CreateButton(MainPage, "Return to Lobby", 6, function()
     if returningToLobby then
         return
     end
